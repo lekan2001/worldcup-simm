@@ -8,6 +8,12 @@ bivariate-Poisson expected-goals model calibrated to the betting market, and run
 **1,000,000,000 simulations** — including the probability that **both teams
 score**.
 
+It also ships a **properly fitted Dixon-Coles model** (`dixon_coles.py`) trained
+by time-weighted maximum likelihood on ~12,000 real international matches, and a
+**validation harness** (`validation.py`) that backtests out-of-sample with proper
+scoring rules to check whether the models are over- or under-fit. See
+[Model validation](#model-validation).
+
 ---
 
 ## Headline results (1,000,000,000 simulations)
@@ -88,24 +94,107 @@ main reason *both teams score* clears 53%.
      shootout** (Belgium 53% as the higher-ranked side).
    - Runs in numpy batches; the default 1e9 sims complete in ~2.5 minutes.
 
+3. **`dixon_coles.py`** — the *data-fit* alternative to the hand-tuned `model.py`.
+   A **Dixon-Coles (1997)** model: every team gets attack & defence ratings, plus
+   a global home advantage and the low-score correlation term (ρ), estimated by
+   **time-weighted maximum likelihood** on ~12,000 real matches (2014-present,
+   trained strictly *before* the fixture date to avoid leakage). No market input,
+   no manual nudges — purely data.
+
+---
+
+## Model validation
+
+Is the model over- or under-fit? We answer it with numbers, not vibes:
+`validation.py` runs a **strict time-based backtest** — train on matches before
+2024-01-01, test on the 2,623 matches in `[2024-01-01, 2026-07-01)` — and scores
+probabilistic 1X2 predictions with **log-loss**, **Brier**, and **RPS** (the
+proper ordinal metric for football). The over/under-fit signal is the *gap*
+between in-sample and out-of-sample loss.
+
+**Backtest (out-of-sample):**
+
+| Model | train LL | test LL | gap | test Brier | test RPS |
+|---|---|---|---|---|---|
+| Base rate (constant) | 1.0505 | 1.0541 | +0.004 | 0.636 | 0.227 |
+| Poisson independent (ρ=0) | 0.8728 | 0.8700 | −0.003 | 0.511 | 0.168 |
+| **Dixon-Coles (full)** | **0.8726** | **0.8697** | **−0.003** | **0.510** | **0.168** |
+
+Test loss ≈ train loss (gap ≈ 0, slightly *negative*) and far below the
+base-rate floor ⇒ **not overfit, and not underfit** relative to what's learnable
+from goals data. ρ adds only a whisker over independent Poisson.
+
+**Regularisation sweep** (ridge `reg`): test loss is flat-to-best at low `reg`
+(0.01–0.1) with **no train/test gap opening up** — with ~9,300 training matches
+the model has plenty of data and *does not* overfit. Only at heavy `reg ≥ 10` does
+it start to **underfit** (both losses rise). The default `reg=1.0` was very
+slightly over-regularised.
+
+**Time-decay sweep** (`xi`): a gentle decay (half-life ~3–4 years, `xi≈0.0005`)
+minimises test loss; aggressive recency weighting (`xi≥0.003`) throws away data
+and hurts. The original default `xi=0.0018` (half-life 385 d) was a touch too
+aggressive.
+
+**Calibration:** the reliability diagram (`calibration.png`) tracks the diagonal
+closely across all probability bins (e.g. predicted 0.65 → observed 0.65,
+predicted 0.85 → observed 0.86) — well-calibrated out-of-sample, with only mild
+under-confidence in the mid-range.
+
+### Verdict on over/under-fitting
+
+- The **hand-tuned `model.py`** is structurally *simple* (high bias) and its
+  agreement with the market is partly *self-fulfilling* (two multipliers were
+  tuned to the market line). Its billion simulations add **precision, not
+  accuracy** — MC error → 0 while model error is unchanged.
+- The **fitted Dixon-Coles** model is, by the backtest, **neither over- nor
+  under-fit**: test loss matches train loss and beats the base-rate floor by a
+  wide margin, and it's well-calibrated. If anything the *initial* hyper-params
+  leaned slightly toward under-fitting (too much regularisation + too-aggressive
+  recency); the out-of-sample-optimal settings are `xi≈0.0005, reg≈0.1`.
+
+### Independent cross-check on the fixture
+
+Trained on data only (no market, no injury news), Dixon-Coles lands close to the
+market-calibrated `model.py` — strong mutual corroboration:
+
+| | `model.py` (v1, market-cal.) | Dixon-Coles (default) | Dixon-Coles (tuned `xi=.0005,reg=.1`) |
+|---|---|---|---|
+| Belgium xG | 1.53 | 1.54 | 1.48 |
+| Senegal xG | 1.10 | 1.15 | 0.91 |
+| Belgium win | 46.6% | 45.5% | 49.8% |
+| Draw | 27.8% | 27.2% | 27.6% |
+| Senegal win | 25.6% | 27.3% | 22.5% |
+| Both teams score | 53.7% | 54.5% | 46.7% |
+
+The spread across configs comes from **one lever — recency weighting**: weight
+recent games more and Senegal's attacking form + Belgium's draws lift Senegal and
+BTTS; weight the long run more and Belgium's elite track record dominates. Note
+Dixon-Coles **cannot see Mendy's injury** (it's rating-based), which is exactly
+the kind of signal the hand model encodes manually — so the two are complementary.
+
 ---
 
 ## Run it yourself
 
 ```bash
 pip install -r requirements.txt
+python3 fetch_data.py            # download the historical dataset (writes data/)
 
-# full billion-sim run (writes results.json), ~2.5 min
-python3 simulate.py -n 1000000000 -b 25000000 --json results.json
+# --- hand-tuned Monte Carlo (v1) ---
+python3 simulate.py -n 1000000000 -b 25000000 --json results.json  # full 1e9, ~2.5 min
+python3 simulate.py -n 20000000 -b 20000000                        # quick check, ~10s
+python3 model.py                                                   # inspect params
 
-# quick 20M-sim sanity check (~10s)
-python3 simulate.py -n 20000000 -b 20000000
+# --- fitted Dixon-Coles (v2) ---
+python3 dixon_coles.py --home Belgium --away Senegal --before 2026-07-01
+python3 dixon_coles.py --home Belgium --away Senegal --before 2026-07-01 --xi 0.0005 --reg 0.1
 
-# inspect the derived model parameters
-python3 model.py
+# --- validation: backtest, complexity sweeps, calibration plot ---
+python3 validation.py            # writes calibration.png
 ```
 
-`results.json` in this repo is the saved output of the full billion-sim run.
+`results.json` is the saved billion-sim output; `calibration.png` is the
+out-of-sample reliability diagram.
 
 ---
 
@@ -120,6 +209,7 @@ python3 model.py
 - ESPN — match odds & spread — https://www.espn.com/soccer/odds/_/gameId/760493
 - Sportytrader — model prediction & odds — https://www.sportytrader.com/en/betting-tips/belgium-senegal-356699/
 - AiScore — head-to-head history — https://www.aiscore.com/head-to-head/soccer-belgium-vs-senegal
+- Historical results dataset (Dixon-Coles training data) — martj42/international_results — https://github.com/martj42/international_results
 
 > ⚠️ This is a statistical model for interest/education, not betting advice.
 > Football is high-variance — one match is decided by the tails, not the mean.
